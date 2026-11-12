@@ -51,6 +51,10 @@
 //         Sat  06-09-2003 - Added function SEQ_ValidateFolder
 //         Thu  06-07-2006 - Fixed SEQ_SelectOutFile. It assumed work space
 //                           objects VDF 7 style.
+//         Thu  12-11-2026 - SEQ_SelectDirectory and SEQ_DeleteFileToBin call
+//                           vWin32fh. This file's own structs had the 32-bit
+//                           layout only, and the delete passed a UTF-8 path to
+//                           a wide-text call. No conversion to OEM any more.
 //
 //**********************************************************************
 use ui.pkg
@@ -345,39 +349,11 @@ procedure SEQ_Prepare_SaveDialog global
   set HideReadOnly_State of oSEQ_SaveFlDlg# To True
 end_procedure
 
-//declare C structure struct_browseinfo
-//as documented in MSDN under Windows Shell API
-Struct tFilesBrowseInfo
-    handle hWndOwner
-    Pointer pIDLRoot
-    Pointer pszDisplayName
-    Pointer lpszTitle
-    dWord ulFlags
-    Pointer lpfnCallback
-    dWord lParam
-    dWord iImage
-End_Struct
-
-// Type tFilesBrowseInfo
-//   Field tFilesBrowseInfo.hWndOwner      as handle
-//   Field tFilesBrowseInfo.pIDLRoot       as Pointer
-//   Field tFilesBrowseInfo.pszDisplayName as Pointer
-//   Field tFilesBrowseInfo.lpszTitle      as Pointer
-//   Field tFilesBrowseInfo.ulFlags        as dWord
-//   Field tFilesBrowseInfo.lpfnCallback   as Pointer
-//   Field tFilesBrowseInfo.lParam         as dWord
-//   Field tFilesBrowseInfo.iImage         as dWord
-// End_Type  // tFilesBrowseInfo
-
-#IFDEF IS$WIN64
-External_Function FilesSHBrowseForFolder "SHBrowseForFolder" shell32.dll ;
-    pointer lpdWordx ;
-    Returns Pointer
-#ELSE
-External_Function FilesSHBrowseForFolder   "SHBrowseForFolder"   shell32.dll pointer lpdWordx returns dWord
-#ENDIF
-External_Function FilesSHGetPathFromIDList "SHGetPathFromIDList" shell32.dll pointer pidList pointer lpBuffer returns dWord
-External_Function FilesCoTaskMemFree       "CoTaskMemFree"       ole32.dll   pointer pv returns Integer
+// SEQ_SelectDirectory and SEQ_DeleteFileToBin go through vWin32fh (wvaW32fh.pkg
+// above Uses it): its structs have the layout Windows reads in 32-bit and 64-bit
+// programs, and its calls take wide text. The copies this file had did not. In a
+// 64-bit program Windows wrote the folder dialog's answer past the end of the
+// struct and read the delete's path and flags from the wrong bytes.
 
 // If function ConvertChar is not already defined we define it here:
 #IFDEF get_ConvertChar
@@ -396,40 +372,7 @@ External_Function FilesCoTaskMemFree       "CoTaskMemFree"       ole32.dll   poi
 
 // returns folder name if a folder was selected, otherwise returns ""
 function SEQ_SelectDirectory global string lsCaption returns string
-  string sFolder sTitle sRval
-  tFilesBrowseInfo sBrowseInfo
-  tFilesBrowseInfo sBrowseInfoEmpty
-  pointer lpItemIdList lpsFolder lpsBrowseInfo lpsTitle
-  integer iFolderSelected iObj iRetval
-
-  // fill string variable with null characters
-  Move sBrowseInfoEmpty to sBrowseInfo
-
-  if (lsCaption<>"") begin
-    move (ConvertChar(1,lsCaption)) to sTitle // toAnsi
-    Move (AddressOf(sTitle)) to lpsTitle
-    Move lpsTitle to sBrowseInfo.lpszTitle
-  end
-
-  Move (window_handle(focus(desktop))) to sBrowseInfo.hWndOwner
-
-  Move (AddressOf(sBrowseInfo)) to lpsBrowseInfo
-
-  // null 128 chars into var (make space)
-  move (repeat(character(0), 128)) to sFolder
-  Move (AddressOf(sFolder)) to lpsFolder
-
-  // select folder
-  move (FilesSHBrowseForFolder(lpsBrowseInfo)) to lpItemIdList
-  // get selected folder name
-  move (FilesSHGetPathFromIDList(lpItemIdList, lpsFolder)) to iFolderSelected
-
-  // free memory and IDL
-  Move (FilesCoTaskMemFree(lpItemIdList)) To iRetval
-
-  if (iFolderSelected<>0) move (CString(sFolder)) to sRval
-  else move "" to sRval
-  function_return (ConvertChar(0,sRval))
+  function_return (vSHBrowseForFolder(lsCaption))
 End_Function  // GetSelectFolder
 
 class aps.SelectDirForm is a aps.Form
@@ -665,52 +608,12 @@ define xFOF_FILESONLY         for |CI$0080  // on *.*, do only files
 define xFOF_SIMPLEPROGRESS    for |CI$0100  // means don't show names of files
 define xFOF_NOCONFIRMMKDIR    for |CI$0200  // don't confirm making any needed dirs
 
-Struct tFILES_SHFILEOPSTRUCT
-    Handle files_hWnd
-    Integer files_wFunc
-    Pointer files_pFrom
-    Pointer files_pTo
-    Short files_fFlags
-    Short files_fAnyOperationsAborted
-    Pointer files_hNameMappings
-    Pointer files_lpszProgressTitle  // only used if xFOF_SIMPLEPROGRESS
-End_Struct
-
-// Type tFILES_SHFILEOPSTRUCT
-//   Field files_hWnd                   as Handle
-//   Field files_wFunc                  as Integer
-//   Field files_pFrom                  as Pointer
-//   Field files_pTo                    as Pointer
-//   Field files_fFlags                 as Short
-//   Field files_fAnyOperationsAborted  as Short
-//   Field files_hNameMappings          as Pointer
-//   Field files_lpszProgressTitle      as Pointer // only used if xFOF_SIMPLEPROGRESS
-// End_Type
-
-// [DFRefactor] ANSI and wide side by side - the compiler picks (DataFlex 26 and later is Unicode).
-// Same DataFlex name on both arms, so no call site changes. A buffer handed to the wide
-// entry is WString, not String - check the ones that pass raw memory.
-#IF (!@ < 260)
-External_Function FILES_SHFileOperation "SHFileOperationA" Shell32.dll ;
-        pointer lpFileOp returns integer
-#ELSE
-External_Function FILES_SHFileOperation "SHFileOperationW" Shell32.dll ;
-    pointer lpFileOp ;
-    Returns integer
-#ENDIF
-
+// Moves fn# to the recycle bin, with no questions and no progress window. Give it
+// a full path: Windows deletes a file named without one for good.
 procedure SEQ_DeleteFileToBin global string fn#
   Integer iVoid
-  tFILES_SHFILEOPSTRUCT strFileOpt
-  tFILES_SHFILEOPSTRUCT strFileOptEmpty
-  Pointer lpFileOpt lpFileName
-  Move strFileOptEmpty to strFileOpt
-  Move xFO_DELETE to strFileOpt.files_wFunc
-  Move (AddressOf(fn#)) to lpFileName
-  Move lpFileName to strFileOpt.files_pFrom
-  Move (xFOF_SILENT ior xFOF_NOCONFIRMATION ior xFOF_ALLOWUNDO) to strFileOpt.files_fFlags
-  Move (AddressOf(strFileOpt)) to lpFileOpt
-  Move (FILES_SHFileOperation(lpFileOpt)) to iVoid
+  Get FileOperation of (oShellFileOperations(Self)) fn# "" vFO_DELETE ;
+      (vFOF_SILENT ior vFOF_NOCONFIRMATION ior vFOF_ALLOWUNDO) to iVoid
 end_procedure
 
 class cSEQ_FileReader is a TS_TimeEstimator
